@@ -1,0 +1,39 @@
+# Every 15 minutes: Medusa must answer /health and the VM must have free RAM.
+# A failed run makes GitHub email the repo owner.
+name: monitor-oracle
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Health
+        run: |
+          for i in 1 2 3; do
+            curl -fsS --max-time 20 https://api.stovima.com/health && exit 0
+            sleep 20
+          done
+          echo "::error::api.stovima.com/health is down"
+          exit 1
+
+      - name: Memory
+        env:
+          SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+          HOST: ${{ secrets.ORACLE_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          avail=$(ssh -i ~/.ssh/id_deploy "ubuntu@$HOST" "free -m | awk '/^Mem:/{print \$7}'")
+          swap=$(ssh -i ~/.ssh/id_deploy "ubuntu@$HOST" "free -m | awk '/^Swap:/{print \$3}'")
+          echo "available=${avail}MB swap_used=${swap}MB"
+          if [ "$avail" -lt 150 ] || [ "$swap" -gt 1200 ]; then
+            echo "::error::Oracle VM low on memory: available ${avail}MB, swap used ${swap}MB"
+            exit 1
+          fi
