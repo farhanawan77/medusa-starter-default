@@ -1,0 +1,60 @@
+# Builds Medusa on GitHub (the Oracle VM is too small to build) and ships the
+# built server to it. The VM keeps /opt/medusa/.env; only code is replaced.
+name: deploy-oracle
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-oracle
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install
+        run: npx -y yarn@1.22.22 install --frozen-lockfile
+
+      - name: Build
+        env:
+          NODE_ENV: production
+          MEDUSA_BACKEND_URL: https://api.stovima.com
+          MEDUSA_ADMIN_BACKEND_URL: https://api.stovima.com
+        run: npx medusa build
+
+      - name: SSH setup
+        env:
+          SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Ship and restart
+        env:
+          HOST: ${{ secrets.ORACLE_HOST }}
+        run: |
+          SSH="ssh -i ~/.ssh/id_deploy"
+          rsync -az --delete --exclude node_modules --exclude .env \
+            -e "$SSH" .medusa/server/ "ubuntu@$HOST:/opt/medusa/"
+          $SSH "ubuntu@$HOST" 'cd /opt/medusa \
+            && NODE_OPTIONS=--max-old-space-size=700 npm install --omit=dev --no-audit --no-fund --loglevel=error \
+            && sudo systemctl restart medusa'
+          for i in $(seq 1 30); do
+            sleep 5
+            curl -fsS https://api.stovima.com/health && exit 0
+          done
+          echo "Medusa did not come back healthy" >&2
+          exit 1
