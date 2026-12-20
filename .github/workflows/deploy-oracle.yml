@@ -42,19 +42,45 @@ jobs:
           chmod 600 ~/.ssh/id_deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
 
-      - name: Ship and restart
+      - name: Ship, switch, rollback on failure
         env:
           HOST: ${{ secrets.ORACLE_HOST }}
         run: |
+          REL=${GITHUB_SHA::7}
           SSH="ssh -i ~/.ssh/id_deploy"
+          # Deps fingerprint: when unchanged, the VM hardlinks the live node_modules.
+          cat .medusa/server/package.json yarn.lock | sha256sum | cut -c1-16 > .medusa/server/.lockhash
+          $SSH "ubuntu@$HOST" "mkdir -p /opt/medusa/releases/$REL"
           rsync -az --delete --exclude node_modules --exclude .env \
-            -e "$SSH" .medusa/server/ "ubuntu@$HOST:/opt/medusa/"
-          $SSH "ubuntu@$HOST" 'cd /opt/medusa \
-            && NODE_OPTIONS=--max-old-space-size=700 npm install --omit=dev --no-audit --no-fund --loglevel=error \
-            && sudo systemctl restart medusa'
-          for i in $(seq 1 30); do
+            -e "$SSH" .medusa/server/ "ubuntu@$HOST:/opt/medusa/releases/$REL/"
+          $SSH "ubuntu@$HOST" "REL=$REL bash -s" <<'EOF'
+          set -euo pipefail
+          cd /opt/medusa
+          PREV=$(readlink current)
+          NEW=/opt/medusa/releases/$REL
+          if [ "$(cat "$PREV/.lockhash" 2>/dev/null)" = "$(cat "$NEW/.lockhash")" ] && [ -d "$PREV/node_modules" ]; then
+            [ -d "$NEW/node_modules" ] || cp -al "$PREV/node_modules" "$NEW/node_modules"
+            [ -f "$PREV/package-lock.json" ] && cp "$PREV/package-lock.json" "$NEW/" || true
+          else
+            (cd "$NEW" && NODE_OPTIONS=--max-old-space-size=700 npm install --omit=dev --no-audit --no-fund --loglevel=error)
+          fi
+          ln -sfn "$NEW" current
+          sudo systemctl restart medusa
+          for i in $(seq 1 36); do
             sleep 5
-            curl -fsS https://api.stovima.com/health && exit 0
+            if curl -fsS localhost:9000/health >/dev/null 2>&1; then
+              echo "healthy: $REL"
+              # Keep the 3 newest releases (never the live one).
+              ls -1t releases | tail -n +4 | grep -vx "$REL" | xargs -r -I{} rm -rf releases/{} || true
+              exit 0
+            fi
           done
-          echo "Medusa did not come back healthy" >&2
+          echo "health failed, rolling back to $PREV"
+          journalctl -u medusa -n 30 --no-pager -o cat | grep -viE "key|secret|password|postgres://" || true
+          ln -sfn "$PREV" current
+          sudo systemctl restart medusa
           exit 1
+          EOF
+
+      - name: Public health
+        run: curl -fsS https://api.stovima.com/health
